@@ -14,7 +14,32 @@ info() {
   echo "[INFO]  $*"
 }
 
+CLEAN=false
+NO_PULL=false
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [--clean] [--no-pull] [-h|--help]
+  --clean    Remove cached git repository and build artifacts before building
+  --no-pull  Skip updating the cached git repository
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --clean) CLEAN=true ;;
+    --no-pull) NO_PULL=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *) die "Unknown option: $1 (try --help)" ;;
+  esac
+  shift
+done
+
 OUTDIR=$(pwd)
+CACHE_DIR="${DEB_BUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/create-deb-scripts}"
+REPO_DIR="${CACHE_DIR}/ghostty"
 
 BUILD_TMP=$(mktemp -d -t makeghostty.XXXXXX)
 cleanup() {
@@ -103,28 +128,45 @@ if [[ -z "$ZIG_CMD" ]]; then
   ZIG_CMD="${BUILD_TMP}/zig-${ZIG_ARCH}-linux-${REQUIRED_ZIG}/zig"
 fi
 
-git clone --depth=1 https://github.com/ghostty-org/ghostty.git "${BUILD_TMP}/ghostty"
-cd "${BUILD_TMP}/ghostty"
+if [[ "$CLEAN" == true && -d "${REPO_DIR}" ]]; then
+  info "Cleaning cached repo: ${REPO_DIR}"
+  rm -rf "${REPO_DIR}"
+fi
 
-PKGVER=$(git describe --tags --always | sed -e 's/^v//' -e 's/-/./g')
-DATE=$(git log -1 --date=short --pretty=format:%cd | sed 's/-/./g' | sed 's/_/./g')
-ZON_VER=$(grep -m 1 -oP '\.version\s*=\s*"\K[^"]+' build.zig.zon || echo "1.0.0")
-
-# A shallow clone with no tags makes `git describe --always` return the
-# abbreviated commit hash. Hashes can start with a digit, so checking only
-# the first character incorrectly sends values such as `88b4cd0` to Zig as a
-# version string. Require a semantic-version-like numeric prefix instead.
-if [[ "$PKGVER" =~ ^[0-9]+\.[0-9]+ ]]; then
-  if [[ "$PKGVER" =~ ^(.*)\.([0-9]+)\.g([0-9a-f]+)$ ]]; then
-    UPSTREAM="${BASH_REMATCH[1]}"
-    HASH="${BASH_REMATCH[3]}"
+if [[ -d "${REPO_DIR}/.git" ]]; then
+  cd "${REPO_DIR}"
+  if [[ "$NO_PULL" == false ]]; then
+    info "Updating cached repo: ${REPO_DIR}"
+    git checkout -- .
+    git fetch --tags --force origin
+    if ! git merge --ff-only '@{u}'; then
+      die "Fast-forward update failed in ${REPO_DIR}. Re-run with --clean for a fresh clone."
+    fi
   else
-    UPSTREAM="$PKGVER"
-    HASH=""
+    info "Reusing cached repo without pulling: ${REPO_DIR}"
   fi
 else
+  mkdir -p "${CACHE_DIR}"
+  info "Cloning Ghostty into ${REPO_DIR}..."
+  git clone https://github.com/ghostty-org/ghostty.git "${REPO_DIR}"
+  cd "${REPO_DIR}"
+fi
+
+DATE=$(git log -1 --date=short --pretty=format:%cd | sed 's/-/./g' | sed 's/_/./g')
+HASH=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+ZON_VER=$(grep -m 1 -oP '\.version\s*=\s*"\K[^"]+' build.zig.zon || true)
+
+if [[ -n "$ZON_VER" ]]; then
   UPSTREAM="$ZON_VER"
-  HASH=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+else
+  PKGVER=$(git describe --tags --always | sed -e 's/^v//' -e 's/-/./g')
+  if [[ "$PKGVER" =~ ^([0-9]+\.[0-9]+.*)\.([0-9]+)\.g([0-9a-f]+)$ ]]; then
+    UPSTREAM="${BASH_REMATCH[1]}"
+  elif [[ "$PKGVER" =~ ^[0-9]+\.[0-9]+ ]]; then
+    UPSTREAM="$PKGVER"
+  else
+    UPSTREAM="1.0.0"
+  fi
 fi
 
 ZIG_VERSION="${UPSTREAM}"

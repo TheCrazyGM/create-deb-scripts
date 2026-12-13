@@ -13,9 +13,34 @@ die() {
 }
 info() { echo "[INFO]  $*"; }
 
+CLEAN=false
+NO_PULL=false
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [--clean] [--no-pull] [-h|--help]
+  --clean    Remove cached git repository and build artifacts before building
+  --no-pull  Skip updating the cached git repository
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --clean) CLEAN=true ;;
+    --no-pull) NO_PULL=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *) die "Unknown option: $1 (try --help)" ;;
+  esac
+  shift
+done
+
 # makenvim.sh - Build Neovim Debian package from git
 
 OUTDIR=$(pwd)
+CACHE_DIR="${DEB_BUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/create-deb-scripts}"
+REPO_DIR="${CACHE_DIR}/neovim"
 
 # Temp dir
 BUILD_TMP=$(mktemp -d -t makenvim.XXXXXX)
@@ -35,25 +60,50 @@ for cmd in git cmake make dpkg-deb; do
   command -v "$cmd" >/dev/null 2>&1 || die "Missing required tool: $cmd"
 done
 
-# Clone repo
-git clone --depth=1 https://github.com/neovim/neovim.git "$BUILD_TMP/neovim"
-cd "$BUILD_TMP/neovim"
+# Clone or update cached repo
+if [[ "$CLEAN" == true && -d "${REPO_DIR}" ]]; then
+  info "Cleaning cached repo: ${REPO_DIR}"
+  rm -rf "${REPO_DIR}"
+fi
 
-# Compute version
-PKGVER=$(git describe --always | sed -e 's:-:.:g' -e 's:v::')
-DATE=$(git log -1 --date=short --pretty=format:%cd | sed 's:-:.:g' | sed 's:_:.:g')
-# Depth-1 clones fetch no tags, so git describe always falls back to a
-# short commit hash; the upstream version comes from project metadata.
-if [[ "$PKGVER" =~ ^([0-9a-f]+)$ ]]; then
-  MAJOR=$(grep -oE 'set\(NVIM_VERSION_MAJOR [0-9]+\)' CMakeLists.txt | grep -oE '[0-9]+')
-  MINOR=$(grep -oE 'set\(NVIM_VERSION_MINOR [0-9]+\)' CMakeLists.txt | grep -oE '[0-9]+')
-  PATCH=$(grep -oE 'set\(NVIM_VERSION_PATCH [0-9]+\)' CMakeLists.txt | grep -oE '[0-9]+')
-  PRERELEASE=$(grep -oE 'set\(NVIM_VERSION_PRERELEASE "[^"]*"\)' CMakeLists.txt | cut -d'"' -f2 || true)
-  UPSTREAM="${MAJOR}.${MINOR}.${PATCH}${PRERELEASE}"
-  HASH="${BASH_REMATCH[1]}"
+if [[ -d "${REPO_DIR}/.git" ]]; then
+  cd "${REPO_DIR}"
+  if [[ "$NO_PULL" == false ]]; then
+    info "Updating cached repo: ${REPO_DIR}"
+    git checkout -- .
+    git fetch --tags --force origin
+    if ! git merge --ff-only '@{u}'; then
+      die "Fast-forward update failed in ${REPO_DIR}. Re-run with --clean for a fresh clone."
+    fi
+  else
+    info "Reusing cached repo without pulling: ${REPO_DIR}"
+  fi
 else
-  UPSTREAM="$PKGVER"
-  HASH=""
+  mkdir -p "${CACHE_DIR}"
+  info "Cloning Neovim into ${REPO_DIR}..."
+  git clone https://github.com/neovim/neovim.git "${REPO_DIR}"
+  cd "${REPO_DIR}"
+fi
+
+# Compute version (metadata-first so full-clone tags never downgrade installed .debs)
+DATE=$(git log -1 --date=short --pretty=format:%cd | sed 's:-:.:g' | sed 's:_:.:g')
+HASH=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+MAJOR=$(grep -oE 'set\(NVIM_VERSION_MAJOR [0-9]+\)' CMakeLists.txt | grep -oE '[0-9]+' || true)
+MINOR=$(grep -oE 'set\(NVIM_VERSION_MINOR [0-9]+\)' CMakeLists.txt | grep -oE '[0-9]+' || true)
+PATCH=$(grep -oE 'set\(NVIM_VERSION_PATCH [0-9]+\)' CMakeLists.txt | grep -oE '[0-9]+' || true)
+PRERELEASE=$(grep -oE 'set\(NVIM_VERSION_PRERELEASE "[^"]*"\)' CMakeLists.txt | cut -d'"' -f2 || true)
+
+if [[ -n "$MAJOR" && -n "$MINOR" && -n "$PATCH" ]]; then
+  UPSTREAM="${MAJOR}.${MINOR}.${PATCH}${PRERELEASE}"
+else
+  PKGVER=$(git describe --tags --always | sed -e 's/^v//' -e 's/-/./g')
+  if [[ "$PKGVER" =~ ^([0-9]+\.[0-9]+.*)\.([0-9]+)\.g([0-9a-f]+)$ ]]; then
+    UPSTREAM="${BASH_REMATCH[1]}"
+  elif [[ "$PKGVER" =~ ^[0-9]+\.[0-9]+ ]]; then
+    UPSTREAM="$PKGVER"
+  else
+    UPSTREAM="0.0.0"
+  fi
 fi
 
 UPSTREAM="${UPSTREAM//-/\~}"
@@ -94,17 +144,40 @@ fi
 # libs are declared as package dependencies.
 DEPENDS="libc6"
 
-# Prepare
-rm -rf build .builds .deps
+# Neovim's bundled libghostty-vt requires Zig >= 0.17.0.
+# If the active zig on PATH is older, prepend a local Zig 0.17.x installation.
+REQUIRED_ZIG="0.17.0"
+zig_version_ok() {
+  local ver="$1"
+  [[ "$ver" == 0.17.* ]] && dpkg --compare-versions "$ver" ge "$REQUIRED_ZIG"
+}
+if ! command -v zig >/dev/null 2>&1 || ! zig_version_ok "$(zig version 2>/dev/null || echo 0.0.0)"; then
+  for path in /usr/lib/zig/0.17.*/zig; do
+    if [[ -x "$path" ]] && zig_version_ok "$("$path" version 2>/dev/null || echo 0.0.0)"; then
+      info "Prepending local Zig to PATH: $(dirname "$path")"
+      export PATH="$(dirname "$path"):${PATH}"
+      break
+    fi
+  done
+fi
+if ! command -v zig >/dev/null 2>&1 || ! zig_version_ok "$(zig version 2>/dev/null || echo 0.0.0)"; then
+  die "Neovim requires Zig >= ${REQUIRED_ZIG} (0.17.x) to build bundled libghostty-vt. Run ./zig.sh to install it."
+fi
 
-# Build using Neovim's top-level Makefile (handles third-party like luv correctly)
-# Prefer building bundled third-party libraries (luv, libvterm, unibilium, etc.)
+# Build using Neovim's top-level Makefile (handles third-party like luv and libghostty-vt correctly).
+# Preserve build/ and .deps/ across runs for fast incremental rebuilds (use --clean for a fresh build).
+# Prefer building bundled third-party libraries (luv, libghostty-vt, unibilium, etc.)
 # to avoid system-detection issues. Allow override via USE_BUNDLED=0.
+# Set GIT_CEILING_DIRECTORIES so bundled tarballs under .deps/ (e.g. libghostty-vt)
+# do not walk up into Neovim's .git directory and fail on Neovim's `nightly` tag.
 CMAKE_FLAGS=(-DCMAKE_INSTALL_PREFIX=/usr)
 if [[ "$(dpkg --print-architecture)" = "arm64" ]]; then
   CMAKE_FLAGS+=(-DENABLE_JEMALLOC=FALSE)
 fi
-CMAKE_EXTRA_FLAGS="${CMAKE_FLAGS[*]}" CMAKE_BUILD_TYPE=Release make -j "$(nproc)"
+GIT_CEILING_DIRECTORIES="${REPO_DIR}/.deps" \
+  CMAKE_EXTRA_FLAGS="${CMAKE_FLAGS[*]}" \
+  CMAKE_BUILD_TYPE=Release \
+  make -j "$(nproc)"
 
 # Install to pkg dir
 PKGDIR="$BUILD_TMP/pkg"

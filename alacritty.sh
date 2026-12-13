@@ -14,7 +14,32 @@ info() {
   echo "[INFO]  $*"
 }
 
+CLEAN=false
+NO_PULL=false
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [--clean] [--no-pull] [-h|--help]
+  --clean    Remove cached git repository and build artifacts before building
+  --no-pull  Skip updating the cached git repository
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --clean) CLEAN=true ;;
+    --no-pull) NO_PULL=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *) die "Unknown option: $1 (try --help)" ;;
+  esac
+  shift
+done
+
 OUTDIR=$(pwd)
+CACHE_DIR="${DEB_BUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/create-deb-scripts}"
+REPO_DIR="${CACHE_DIR}/alacritty"
 
 BUILD_TMP=$(mktemp -d -t makealacritty.XXXXXX)
 cleanup() {
@@ -43,21 +68,46 @@ else
   info "scdoc not found, man pages will NOT be generated."
 fi
 
-git clone --depth=1 https://github.com/alacritty/alacritty.git "${BUILD_TMP}/alacritty"
-cd "${BUILD_TMP}/alacritty"
-git submodule update --init --recursive
+if [[ "$CLEAN" == true && -d "${REPO_DIR}" ]]; then
+  info "Cleaning cached repo: ${REPO_DIR}"
+  rm -rf "${REPO_DIR}"
+fi
 
-# Versioning strategy
-PKGVER=$(git describe --tags --always | sed -e 's/^v//' -e 's/-/./g')
-DATE=$(git log -1 --date=short --pretty=format:%cd | sed 's/-/./g' | sed 's/_/./g')
-# Depth-1 clones fetch no tags, so git describe always falls back to a
-# short commit hash; the upstream version comes from project metadata.
-if [[ "$PKGVER" =~ ^([0-9a-f]+)$ ]]; then
-  UPSTREAM=$(grep -m 1 -E '^version = ' alacritty/Cargo.toml | cut -d'"' -f2)
-  HASH="${BASH_REMATCH[1]}"
+if [[ -d "${REPO_DIR}/.git" ]]; then
+  cd "${REPO_DIR}"
+  if [[ "$NO_PULL" == false ]]; then
+    info "Updating cached repo: ${REPO_DIR}"
+    git checkout -- .
+    git fetch --tags --force origin
+    if ! git merge --ff-only '@{u}'; then
+      die "Fast-forward update failed in ${REPO_DIR}. Re-run with --clean for a fresh clone."
+    fi
+    git submodule update --init --recursive
+  else
+    info "Reusing cached repo without pulling: ${REPO_DIR}"
+  fi
 else
-  UPSTREAM="$PKGVER"
-  HASH=""
+  mkdir -p "${CACHE_DIR}"
+  info "Cloning Alacritty into ${REPO_DIR}..."
+  git clone https://github.com/alacritty/alacritty.git "${REPO_DIR}"
+  cd "${REPO_DIR}"
+  git submodule update --init --recursive
+fi
+
+# Versioning strategy (metadata-first so full-clone tags never downgrade installed .debs)
+DATE=$(git log -1 --date=short --pretty=format:%cd | sed 's/-/./g' | sed 's/_/./g')
+HASH=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+UPSTREAM=$(grep -m 1 -E '^version = ' alacritty/Cargo.toml | cut -d'"' -f2 || true)
+
+if [[ -z "$UPSTREAM" ]]; then
+  PKGVER=$(git describe --tags --always | sed -e 's/^v//' -e 's/-/./g')
+  if [[ "$PKGVER" =~ ^([0-9]+\.[0-9]+.*)\.([0-9]+)\.g([0-9a-f]+)$ ]]; then
+    UPSTREAM="${BASH_REMATCH[1]}"
+  elif [[ "$PKGVER" =~ ^[0-9]+\.[0-9]+ ]]; then
+    UPSTREAM="$PKGVER"
+  else
+    UPSTREAM="0.0.0"
+  fi
 fi
 
 UPSTREAM="${UPSTREAM//-/\~}"
